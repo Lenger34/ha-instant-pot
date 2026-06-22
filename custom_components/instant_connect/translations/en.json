@@ -1,0 +1,17 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Instant Pot (Instant Connect)",
+        "description": "Enter your Instant Connect credentials.\n\n Privacy: This integration communicates directly and ONLY with the official AWS Cognito and Fresco KitchenOS servers required to operate your appliance. No data or telemetry is sent to third-party tracking or marketing servers.",
+        "data": {
+          "email": "Email Address",
+          "password": "Password"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "This account is already configured."
+    }
+  }
+}
