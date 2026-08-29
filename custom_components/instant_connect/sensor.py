@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import time
 
 from homeassistant.components.sensor import SensorEntity
@@ -18,7 +18,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
         entities.append(FrescoStatusSensor(hub, device))
         entities.append(FrescoWarningSensor(hub, device))
         entities.append(FrescoTimerSensor(hub, device))
-        
+        entities.append(FrescoActiveProgramSensor(hub, device))
+        entities.append(FrescoEndTimeSensor(hub, device))
+
     async_add_entities(entities)
 
 class FrescoStatusSensor(SensorEntity):
@@ -228,4 +230,145 @@ class FrescoTimerSensor(SensorEntity):
             self._duration = None
             self._attr_native_value = "00:00"
 
+        self.async_write_ha_state()
+
+def _find_progress(data):
+    """Locate the progress dict across known device_state_event shapes."""
+    prog = (
+        data.get("capability", {}).get("state", {}).get("progress")
+        if isinstance(data.get("capability"), dict)
+        else None
+    )
+    if isinstance(prog, dict):
+        return prog
+    prog = data.get("progress")
+    if isinstance(prog, dict):
+        return prog
+    return None
+
+
+class FrescoActiveProgramSensor(SensorEntity):
+    """The program the appliance is ACTUALLY running.
+
+    The mode/temperature selects are staged control inputs for the next
+    command — they don't reflect the live program. This sensor reads the
+    device_state_event's capability block: state.text ("Slow Cook") plus
+    the program's live settings as attributes.
+    """
+    _attr_has_entity_name = True
+    _attr_name = "Active Program"
+    _attr_icon = "mdi:chef-hat"
+
+    def __init__(self, hub, device):
+        self.hub = hub
+        self.device = device
+        self.device_id = device["device_id"]
+        self._attr_unique_id = f"{self.device_id}_active_program"
+        self._attr_native_value = "Idle"
+        self._attr_extra_state_attributes = {}
+
+    @property
+    def device_info(self):
+        return DeviceInfo(identifiers={(DOMAIN, self.device_id)})
+
+    async def async_added_to_hass(self):
+        self.remove_callback = self.hub.register_callback(self._handle_update)
+        self.async_write_ha_state()
+
+    async def async_will_remove_from_hass(self):
+        self.remove_callback()
+
+    @staticmethod
+    def _parse_settings(settings):
+        """Flatten the capability settings list to friendly key/values."""
+        out = {}
+        for s in settings or []:
+            key = (s.get("reference_setting_id") or "").split(":")[-1]
+            if not key:
+                continue
+            val = s.get("value") or {}
+            vtype = val.get("type")
+            if vtype == "nominal":
+                out[key] = (val.get("reference_value_id") or "").split(":")[-1]
+            elif vtype == "numeric":
+                out[key] = val.get("value", val.get("amount"))
+            elif vtype == "boolean":
+                out[key] = val.get("value")
+        return out
+
+    @callback
+    def _handle_update(self, data):
+        if data.get("device_id") != self.device_id:
+            return
+        state = data.get("state", "")
+        cap = data.get("capability") or {}
+        if "Ready" in state or "Offline" in state or not cap:
+            self._attr_native_value = "Idle"
+            self._attr_extra_state_attributes = {}
+        else:
+            cap_state = cap.get("state") or {}
+            self._attr_native_value = (
+                cap_state.get("text")
+                or (cap.get("reference_capability_id") or "").split(":")[-1]
+                or "Unknown"
+            )
+            attrs = {
+                "capability_id": cap.get("reference_capability_id"),
+                "phase": cap_state.get("name"),
+            }
+            attrs.update(self._parse_settings(cap.get("settings")))
+            self._attr_extra_state_attributes = attrs
+        self.async_write_ha_state()
+
+
+class FrescoEndTimeSensor(SensorEntity):
+    """When the current program will finish (timestamp).
+
+    Computed from the event's progress anchors: started_at + offset +
+    duration. Timestamp sensors render as relative time in the HA UI
+    ("in 21 hours") and are automation-friendly.
+    """
+    _attr_has_entity_name = True
+    _attr_name = "Cook End Time"
+    _attr_icon = "mdi:clock-end"
+    _attr_device_class = "timestamp"
+
+    def __init__(self, hub, device):
+        self.hub = hub
+        self.device = device
+        self.device_id = device["device_id"]
+        self._attr_unique_id = f"{self.device_id}_end_time"
+        self._attr_native_value = None
+
+    @property
+    def device_info(self):
+        return DeviceInfo(identifiers={(DOMAIN, self.device_id)})
+
+    async def async_added_to_hass(self):
+        self.remove_callback = self.hub.register_callback(self._handle_update)
+        self.async_write_ha_state()
+
+    async def async_will_remove_from_hass(self):
+        self.remove_callback()
+
+    @callback
+    def _handle_update(self, data):
+        if data.get("device_id") != self.device_id:
+            return
+        state = data.get("state", "")
+        prog = _find_progress(data)
+        if "Ready" in state or "Offline" in state or not prog:
+            self._attr_native_value = None
+        else:
+            started = prog.get("started_at")
+            duration = prog.get("duration")
+            if started and duration:
+                end = started + (prog.get("offset") or 0) + duration
+                self._attr_native_value = datetime.fromtimestamp(
+                    end, tz=timezone.utc
+                )
+            elif prog.get("time_remaining"):
+                self._attr_native_value = datetime.fromtimestamp(
+                    time.time() + prog["time_remaining"], tz=timezone.utc
+                )
         self.async_write_ha_state()
