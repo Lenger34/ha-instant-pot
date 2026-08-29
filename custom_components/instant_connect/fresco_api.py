@@ -101,16 +101,31 @@ class FrescoClient:
             return resp.status in (200, 202)
 
     async def listen_for_updates(self, callback: Callable[[Dict[str, Any]], Awaitable[None]]):
-        await self._ensure_auth()
-        ws_url = f"{self.WS_BASE}/?idToken={self.id_token}"
+        backoff = 5
         while True:
             try:
+                # Re-auth and rebuild the URL on EVERY (re)connect — Cognito id
+                # tokens expire (~1 h), so a URL built once before the loop
+                # would make every reconnect after expiry fail forever.
+                await self._ensure_auth()
+                ws_url = f"{self.WS_BASE}/?idToken={self.id_token}"
                 async with self.session.ws_connect(ws_url, heartbeat=30.0) as ws:
+                    _LOGGER.debug("WebSocket connected to %s", self.WS_BASE)
+                    backoff = 5  # reset after a successful connect
                     async for msg in ws:
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             await callback(json.loads(msg.data))
                         elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            _LOGGER.debug("WebSocket closed/error: %s", msg.type)
                             break
-            except Exception:
-                pass
-            await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Don't fail silently — a permanently-broken socket looks
+                # identical to "no news" otherwise.
+                _LOGGER.warning(
+                    "WebSocket connection failed (%s: %s); retrying in %ss",
+                    type(exc).__name__, exc, backoff,
+                )
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 300)
