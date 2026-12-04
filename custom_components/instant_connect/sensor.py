@@ -1,5 +1,9 @@
+from datetime import timedelta
+import time
+
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.core import callback
 from .const import DOMAIN
 import logging
@@ -106,17 +110,31 @@ class FrescoWarningSensor(SensorEntity):
             self.async_write_ha_state()
 
 class FrescoTimerSensor(SensorEntity):
-    """Parses the WebSocket for remaining cook time."""
+    """Remaining cook time.
+
+    The device_state_event payload nests progress at
+    capability.state.progress with `started_at` (epoch), `duration`,
+    `offset` and a point-in-time `time_remaining` (all seconds). Events
+    are only pushed on connect and on state transitions — nothing ticks
+    between them — so this sensor stores the timing anchors from the
+    last event and recomputes locally every 30 s:
+
+        remaining = (started_at + duration) - now
+    """
     _attr_has_entity_name = True
     _attr_name = "Time Remaining"
     _attr_icon = "mdi:timer-outline"
 
     def __init__(self, hub, device):
         self.hub = hub
-        self.device = device  # <-- ALSO FIXED HERE
+        self.device = device
         self.device_id = device["device_id"]
         self._attr_unique_id = f"{self.device_id}_timer"
         self._attr_native_value = "00:00"
+        self._started_at = None
+        self._duration = None
+        self._offset = 0
+        self._remove_tick = None
 
     @property
     def device_info(self):
@@ -124,38 +142,90 @@ class FrescoTimerSensor(SensorEntity):
 
     async def async_added_to_hass(self):
         self.remove_callback = self.hub.register_callback(self._handle_update)
+        # Local tick so the countdown moves between (sparse) cloud events.
+        self._remove_tick = async_track_time_interval(
+            self.hass, self._tick, timedelta(seconds=30)
+        )
         self.async_write_ha_state()
 
     async def async_will_remove_from_hass(self):
         self.remove_callback()
+        if self._remove_tick:
+            self._remove_tick()
+
+    @staticmethod
+    def _find_progress(data):
+        """Locate the progress dict across known payload shapes."""
+        # Shape observed live 2026-08-29: capability.state.progress
+        prog = (
+            data.get("capability", {}).get("state", {}).get("progress")
+            if isinstance(data.get("capability"), dict)
+            else None
+        )
+        if isinstance(prog, dict):
+            return prog
+        # Older/other shapes the original code handled
+        prog = data.get("progress")
+        if isinstance(prog, dict):
+            return prog
+        if isinstance(prog, (int, float)):
+            return {"time_remaining": prog}
+        if "time_remaining" in data:
+            return {"time_remaining": data["time_remaining"]}
+        return None
+
+    @staticmethod
+    def _format(seconds):
+        seconds = max(0, int(seconds))
+        hours, rem = divmod(seconds, 3600)
+        mins, secs = divmod(rem, 60)
+        if hours:
+            return f"{hours:d}:{mins:02d}:{secs:02d}"
+        return f"{mins:02d}:{secs:02d}"
+
+    def _compute_remaining(self):
+        """Remaining seconds from stored anchors, or None."""
+        if self._started_at and self._duration:
+            end = self._started_at + self._offset + self._duration
+            return end - time.time()
+        return None
+
+    @callback
+    def _tick(self, _now=None):
+        remaining = self._compute_remaining()
+        if remaining is None:
+            return
+        if remaining <= 0:
+            # Program elapsed; clear anchors so we stop rewriting state.
+            self._started_at = None
+            self._duration = None
+            self._attr_native_value = "00:00"
+        else:
+            self._attr_native_value = self._format(remaining)
+        self.async_write_ha_state()
 
     @callback
     def _handle_update(self, data):
-        if data.get("device_id") == self.device_id:
-            # Attempt to extract time from various possible KitchenOS schema paths
-            seconds = None
-            
-            if "progress" in data:
-                prog = data["progress"]
-                if isinstance(prog, dict):
-                    seconds = prog.get("time_remaining") or prog.get("remaining") or prog.get("elapsed")
-                elif isinstance(prog, (int, float)):
-                    seconds = prog
-            elif "time_remaining" in data:
-                seconds = data["time_remaining"]
-                
-            if seconds is not None:
-                # Format integer seconds into MM:SS
-                try:
-                    sec_int = int(seconds)
-                    mins, secs = divmod(sec_int, 60)
-                    self._attr_native_value = f"{mins:02d}:{secs:02d}"
-                except ValueError:
-                    self._attr_native_value = str(seconds)
-            
-            # If the pot goes back to Ready/Offline, reset the timer
-            state = data.get("state", "")
-            if "Ready" in state or "Offline" in state:
-                self._attr_native_value = "00:00"
+        if data.get("device_id") != self.device_id:
+            return
 
-            self.async_write_ha_state()
+        prog = self._find_progress(data)
+        if prog:
+            self._started_at = prog.get("started_at")
+            self._duration = prog.get("duration")
+            self._offset = prog.get("offset") or 0
+            remaining = self._compute_remaining()
+            if remaining is None:
+                # No anchors — fall back to the point-in-time value.
+                remaining = prog.get("time_remaining") or prog.get("remaining")
+            if remaining is not None:
+                self._attr_native_value = self._format(remaining)
+
+        # If the pot goes back to Ready/Offline, reset the timer
+        state = data.get("state", "")
+        if "Ready" in state or "Offline" in state:
+            self._started_at = None
+            self._duration = None
+            self._attr_native_value = "00:00"
+
+        self.async_write_ha_state()

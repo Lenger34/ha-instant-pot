@@ -45,7 +45,10 @@ class FrescoDynamicNumber(NumberEntity):
         else:
             self._attr_name = raw_name.replace("Setting", "")
 
-        self.is_time = "Time" in raw_name
+        # "Duration" settings (e.g. DelayStartDuration) are time too — without
+        # this they fell through to the temperature branch and showed raw
+        # seconds labelled °C.
+        self.is_time = "Time" in raw_name or "Duration" in raw_name
         self.divisor = 60.0 if self.is_time else 1.0
         self._attr_native_unit_of_measurement = "min" if self.is_time else "°C"
 
