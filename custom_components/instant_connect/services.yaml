@@ -1,0 +1,15 @@
+add_cook_time:
+  fields:
+    minutes:
+      required: true
+      example: 5
+      selector:
+        number:
+          min: 1
+          max: 120
+          unit_of_measurement: min
+    device_id:
+      required: false
+      selector:
+        device:
+          integration: instant_connect

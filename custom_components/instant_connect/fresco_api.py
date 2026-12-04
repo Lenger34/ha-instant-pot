@@ -105,6 +105,25 @@ class FrescoClient:
             await self._raise_if_refused(resp, command)
         return True
 
+    async def update_cooking(self, device_id: str, capability_id: str, settings: List[Dict[str, Any]]) -> bool:
+        """Change settings of the cook that's running; raises FrescoCommandError if Instant's cloud refuses.
+
+        The shape seanlaidlaw's and cchip201's forks send: only the settings that change.
+        """
+        await self._ensure_auth()
+        command = "kitchenos:Command:Update"
+        headers = {"Authorization": f"Bearer {self.id_token}", "Content-Type": "application/json", "User-Agent": "ktor-client"}
+        payload = {
+            "appliance_module_idx": 0,
+            "device_id": device_id,
+            "command": command,
+            "composite_capabilities": [],
+            "capability": {"reference_capability_id": capability_id, "settings": settings},
+        }
+        async with self.session.post(f"{self.API_BASE}/cooking/execute", headers=headers, json=payload) as resp:
+            await self._raise_if_refused(resp, command)
+        return True
+
     @staticmethod
     async def _raise_if_refused(resp, command: str):
         if resp.status in (200, 202):

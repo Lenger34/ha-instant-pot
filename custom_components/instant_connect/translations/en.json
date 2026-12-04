@@ -13,5 +13,21 @@
     "abort": {
       "already_configured": "This account is already configured."
     }
+  },
+  "services": {
+    "add_cook_time": {
+      "name": "Add cook time",
+      "description": "Adds minutes to the cook the Instant Pot is running now.",
+      "fields": {
+        "minutes": {
+          "name": "Minutes",
+          "description": "How many minutes to add."
+        },
+        "device_id": {
+          "name": "Pot",
+          "description": "The Instant Pot, if you have more than one."
+        }
+      }
+    }
   }
 }
