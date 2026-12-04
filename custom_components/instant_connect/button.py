@@ -1,9 +1,19 @@
 from homeassistant.components.button import ButtonEntity
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from .const import DOMAIN
+from .fresco_api import FrescoCommandError
 import logging
 
 _LOGGER = logging.getLogger(__name__)
+
+
+async def _send(command):
+    """Await a command, so a refusal shows in Home Assistant where the button was pressed."""
+    try:
+        return await command
+    except FrescoCommandError as err:
+        raise HomeAssistantError(str(err)) from err
 
 async def async_setup_entry(hass, entry, async_add_entities):
     hub = hass.data[DOMAIN][entry.entry_id]
@@ -73,18 +83,18 @@ class FrescoStartButton(ButtonEntity):
                 ]:
                     configurations.append({"configuration_id": "kitchenos:InstantBrands:Amount", "value_id": "kitchenos:InstantBrands:Amount:0to500g"})
             
-            await self.hub.client.send_preset_command(self.device_id, "kitchenos:Command:Start", preset_id, configurations)
+            await _send(self.hub.client.send_preset_command(self.device_id, "kitchenos:Command:Start", preset_id, configurations))
             return
 
         modules = schema.get("appliance_modules", [])
         if not modules:
-            return
+            raise HomeAssistantError("Instant's cloud lists no programs for this pot")
 
         capabilities = modules[0].get("capabilities", [])
         staged_mode = self.hub.staged_mode.get(self.device_id)
         selected_cap = next((c for c in capabilities if c.get("id") == staged_mode), None)
         if not selected_cap:
-            return
+            raise HomeAssistantError("Choose a Cooking Mode before Start Cooking")
 
         payload_settings = []
         device_settings = self.hub.staged_settings.get(self.device_id, {})
@@ -121,18 +131,7 @@ class FrescoStartButton(ButtonEntity):
                 composite_payload.append({"reference_capability_id": comp_id, "settings": []})
 
         _LOGGER.info("Starting Manual Mode %s with settings: %s", staged_mode, payload_settings)
-        await self._send_advanced_command("kitchenos:Command:Start", staged_mode, payload_settings, composite_payload)
-
-    async def _send_advanced_command(self, command, cap_id, settings, composites):
-        headers = {"Authorization": f"Bearer {self.hub.client.id_token}", "Content-Type": "application/json"}
-        payload = {
-            "command": command,
-            "device_id": self.device_id,
-            "appliance_module_idx": 0,
-            "capability": {"reference_capability_id": cap_id, "settings": settings},
-            "composite_capabilities": composites
-        }
-        await self.hub.client.session.post(f"{self.hub.client.API_BASE}/cooking/execute-capability", headers=headers, json=payload)
+        await _send(self.hub.client.send_command(self.device_id, "kitchenos:Command:Start", staged_mode, payload_settings, composite_payload))
 
 class FrescoCancelButton(ButtonEntity):
     _attr_has_entity_name = True
@@ -149,7 +148,7 @@ class FrescoCancelButton(ButtonEntity):
         return DeviceInfo(identifiers={(DOMAIN, self.device_id)})
 
     async def async_press(self):
-        await self.hub.client.send_command(self.device_id, "kitchenos:Command:Cancel")
+        await _send(self.hub.client.send_command(self.device_id, "kitchenos:Command:Cancel"))
 
 class FrescoForceVentButton(ButtonEntity):
     _attr_has_entity_name = True
@@ -167,4 +166,4 @@ class FrescoForceVentButton(ButtonEntity):
 
     async def async_press(self):
         settings = [{"reference_setting_id": "kitchenos:InstantBrands:VentingSetting", "value": {"type": "nominal", "reference_value_id": "kitchenos:InstantBrands:VentingQuick"}}]
-        await self.hub.client.send_command(self.device_id, "kitchenos:Command:Start", "kitchenos:InstantBrands:ReleasePressure", settings)
+        await _send(self.hub.client.send_command(self.device_id, "kitchenos:Command:Start", "kitchenos:InstantBrands:ReleasePressure", settings))

@@ -7,6 +7,11 @@ from typing import Optional, List, Dict, Any, Callable, Awaitable
 
 _LOGGER = logging.getLogger(__name__)
 
+
+class FrescoCommandError(Exception):
+    """Instant's cloud refused a command."""
+
+
 class FrescoClient:
     COGNITO_URL = "https://cognito-idp.us-east-2.amazonaws.com/"
     CLIENT_ID = "12h9ohdq2ue95nsrqthm9s9d0l"
@@ -75,19 +80,20 @@ class FrescoClient:
                         dev["schema"] = await r.json()
         return devices
 
-    async def send_command(self, device_id: str, command: str, capability_id: str = None, settings: List[Dict[str, Any]] = None) -> bool:
+    async def send_command(self, device_id: str, command: str, capability_id: str = None, settings: List[Dict[str, Any]] = None, composites: List[Dict[str, Any]] = None) -> bool:
+        """Send a command; raises FrescoCommandError if Instant's cloud refuses it."""
         await self._ensure_auth()
         headers = {"Authorization": f"Bearer {self.id_token}", "Content-Type": "application/json", "User-Agent": "ktor-client"}
         payload = {"command": command, "device_id": device_id, "appliance_module_idx": 0}
         if capability_id:
             payload["capability"] = {"reference_capability_id": capability_id, "settings": settings or []}
-            payload["composite_capabilities"] = []
+            payload["composite_capabilities"] = composites or []
         async with self.session.post(f"{self.API_BASE}/cooking/execute-capability", headers=headers, json=payload) as resp:
-            if resp.status not in (200, 202):
-                _LOGGER.error("Failed to send command: %s", await resp.text())
-            return resp.status in (200, 202)
+            await self._raise_if_refused(resp, command)
+        return True
 
     async def send_preset_command(self, device_id: str, command: str, preset_id: str, configurations: List[Dict[str, Any]] = None) -> bool:
+        """Start an ingredient preset; raises FrescoCommandError if Instant's cloud refuses it."""
         await self._ensure_auth()
         headers = {"Authorization": f"Bearer {self.id_token}", "Content-Type": "application/json", "User-Agent": "ktor-client"}
         payload = {
@@ -96,9 +102,16 @@ class FrescoClient:
             "ingredient_preset": {"ingredient_preset_id": preset_id, "configurations": configurations or []}
         }
         async with self.session.post(f"{self.API_BASE}/cooking/execute", headers=headers, json=payload) as resp:
-            if resp.status not in (200, 202):
-                _LOGGER.error("Failed to send preset command: %s", await resp.text())
-            return resp.status in (200, 202)
+            await self._raise_if_refused(resp, command)
+        return True
+
+    @staticmethod
+    async def _raise_if_refused(resp, command: str):
+        if resp.status in (200, 202):
+            return
+        text = (await resp.text()).strip()
+        _LOGGER.error("Instant's cloud refused %s: HTTP %s %s", command, resp.status, text)
+        raise FrescoCommandError(f"Instant's cloud refused {command.split(':')[-1]} (HTTP {resp.status}): {text[:200]}")
 
     async def listen_for_updates(self, callback: Callable[[Dict[str, Any]], Awaitable[None]]):
         await self._ensure_auth()
